@@ -30,7 +30,8 @@
   "overrides": {
     "monaco-editor": {
       "dompurify": "^3.4.16"
-    }
+    },
+    "tar": "^8.1.0"
   },
   "devDependencies": {
     "@electron-forge/cli": "^8.0.1",
