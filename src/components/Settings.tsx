@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react'
-import { configService, ThemeMode, ContextMode, LlmProvider } from '../services/configService'
+import { configService, ThemeMode, ContextMode, LlmProvider, AssistLevel } from '../services/configService'
 import { ollamaService } from '../services/ollamaService'
-import { recommendedNumCtxForModel } from '../services/modelGuide'
+import { recommendedNumCtxForModel, recommendedAssistForModel } from '../services/modelGuide'
 import { geminiService } from '../services/geminiService'
-import { providers } from '../services/providers'
+import { providers, getProvider } from '../services/providers'
 import { i18nService, useT } from '../services/i18nService'
 import { themeService } from '../services/themeService'
 import { chatHistoryService } from '../services/chatHistoryService'
@@ -111,6 +111,7 @@ const Settings: React.FC<SettingsProps> = ({ onClose, onApiKeySaved }) => {
   const [ollamaThink, setOllamaThink] = useState<'default' | 'on' | 'off' | 'low' | 'medium' | 'high'>('default')
   const [geminiTemperature, setGeminiTemperature] = useState('')
   const [geminiThinking, setGeminiThinking] = useState<'default' | 'off' | 'low' | 'high'>('default')
+  const [assistLevel, setAssistLevel] = useState<AssistLevel>('auto')
   const [ollamaModels, setOllamaModels] = useState<string[]>([])
   const [ollamaReachable, setOllamaReachable] = useState<boolean | null>(null)
   const [languages, setLanguages] = useState<Array<{ code: string; label: string }>>([
@@ -190,6 +191,7 @@ const Settings: React.FC<SettingsProps> = ({ onClose, onApiKeySaved }) => {
         const gTemp = configService.getGeminiTemperature()
         setGeminiTemperature(gTemp !== undefined ? String(gTemp) : '')
         setGeminiThinking(configService.getGeminiThinking() ?? 'default')
+        setAssistLevel(configService.getAssistLevel())
         if (p === 'ollama') {
           refreshOllamaModels()
         }
@@ -454,6 +456,11 @@ const Settings: React.FC<SettingsProps> = ({ onClose, onApiKeySaved }) => {
     configService.setGeminiThinking(value === 'default' ? undefined : value)
   }
 
+  const handleAssistLevelChange = (value: AssistLevel) => {
+    setAssistLevel(value)
+    configService.setAssistLevel(value)
+  }
+
   // Clears Recent Projects (Explorer) and the Quick Open recent-files list.
   // Project files, chats, and settings are untouched.
   const handleClearHistory = () => {
@@ -682,6 +689,41 @@ const Settings: React.FC<SettingsProps> = ({ onClose, onApiKeySaved }) => {
                 ))}
               </select>
             </div>
+
+            <div className="appearance-row">
+              <label htmlFor="assist-level">{t('Assist Injections')}</label>
+              <select
+                id="assist-level"
+                value={assistLevel}
+                onChange={(e) => handleAssistLevelChange(e.target.value as AssistLevel)}
+                className="model-dropdown"
+              >
+                <option value="auto">{t('Auto (per-model estimate)')}</option>
+                <option value="on">{t('On')}</option>
+                <option value="off">{t('Off')}</option>
+              </select>
+            </div>
+            <p className="setting-description">
+              {t('Extra guidance injected into agent-loop prompts (progress digest, advisory notes) for models that need it. Auto follows the per-model estimate; On/Off override it. On a paid provider, On spends extra input tokens.')}
+            </p>
+            {(() => {
+              // "Recommended" display mirrors the num_ctx guide: a
+              // known-model table entry wins, else the provider's own
+              // needsAssist estimate is shown as the auto-resolution.
+              const modelId = provider === 'ollama'
+                ? ollamaModel
+                : (managedModel || (selectedModel === 'custom' ? customModel : selectedModel))
+              const est = recommendedAssistForModel(modelId)
+                ?? getProvider(provider).capabilities(modelId || '').needsAssist
+                ?? false
+              return (
+                <p className="setting-description">
+                  {est
+                    ? t('Recommended for the current model: assist ON.')
+                    : t('Recommended for the current model: assist OFF.')}
+                </p>
+              )
+            })()}
 
             {provider === 'ollama' && (
               <>

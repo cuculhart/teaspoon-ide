@@ -27,6 +27,11 @@ export type ChatMode = 'agent' | 'ask'
 // that support levels (gpt-oss, qwen3, ...).
 export type OllamaThink = boolean | 'low' | 'medium' | 'high'
 
+// Agent-loop "assist" injections ([STATE] digest, advisory notes) for
+// weak models. 'auto' follows the provider's per-model needsAssist
+// estimate; 'on'/'off' are user overrides.
+export type AssistLevel = 'auto' | 'on' | 'off'
+
 // Credentials issued by an organization's management server, stored
 // separately from the personal Gemini key so signing out never destroys it.
 export interface ManagedSession {
@@ -335,6 +340,17 @@ class ConfigService {
 
   setChatMode(mode: ChatMode): void {
     localStorage.setItem('chat_mode', mode)
+  }
+
+  // Assist injections for weak models in agent-loop feedback.
+  // 'auto' (default) follows the model's needsAssist capability.
+  getAssistLevel(): AssistLevel {
+    const value = localStorage.getItem('assist_level')
+    return value === 'on' || value === 'off' ? value : 'auto'
+  }
+
+  setAssistLevel(level: AssistLevel): void {
+    localStorage.setItem('assist_level', level)
   }
 
   // Conversation active when no project is open - restored on the next

@@ -489,5 +489,10 @@
   "This edit drastically shrinks the file": "この編集はファイルを大幅に縮小します",
   "The request used about {pct}% of the model's {ctx}-token context window, so it may be saturated. Starting a new chat - or raising num_ctx - can help.": "リクエストがモデルの {ctx} トークンのコンテキストの約 {pct}% を使用したため、飽和している可能性があります。新しいチャットを始めるか、num_ctx を増やすと改善する場合があります。",
   "Raise num_ctx for this session and retry": "このセッションの num_ctx を増やして再試行",
-  "num_ctx {n}": "num_ctx {n}"
+  "num_ctx {n}": "num_ctx {n}",
+  "Assist Injections": "補助インジェクション",
+  "Auto (per-model estimate)": "自動（モデルごとの推定）",
+  "Extra guidance injected into agent-loop prompts (progress digest, advisory notes) for models that need it. Auto follows the per-model estimate; On/Off override it. On a paid provider, On spends extra input tokens.": "補助が必要なモデル向けにエージェントループのプロンプトへ注入する追加ガイダンス（進捗ダイジェスト・助言メモ）。自動はモデルごとの推定値に従い、オン/オフはそれを上書きします。課金プロバイダーではオンにすると入力トークン料金が増えます。",
+  "Recommended for the current model: assist ON.": "現在のモデルへの推奨: 補助 オン",
+  "Recommended for the current model: assist OFF.": "現在のモデルへの推奨: 補助 オフ"
 }

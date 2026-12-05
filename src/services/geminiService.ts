@@ -83,6 +83,13 @@ export class GeminiService {
         : true,
       thinking: this.thinkingKind(model) ? 'optional' : 'unsupported',
       promptVariant: 'full',
+      // Every request is billed - a personal key and a managed (LiteLLM
+      // virtual) key both consume quota.
+      metered: true,
+      // The flash-lite tier is the known weak layer (it has lost to a
+      // 4B-class local model on real runs); it keeps the assist
+      // injections. Grow this pattern table as weak tiers are found.
+      needsAssist: /-lite/i.test(model),
     }
   }
 

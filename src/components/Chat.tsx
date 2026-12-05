@@ -521,6 +521,11 @@ async function parseAndExecuteFileCommands(
     // Context-window size the run's provider works with (0 = unknown /
     // not applicable). Drives the large-read advisory threshold.
     numCtxLimit?: number
+    // Resolved assist-injection flag for this run (caps.needsAssist
+    // estimate + user's Assist Level override). Gates the advisory
+    // injections listed below - undefined means "keep them" so older
+    // callers stay conservative.
+    needsAssist?: boolean
     // Consecutive write/edit/validation failures per resolved path -
     // at the threshold the user picks continue/change-approach/skip.
     pathFailStreak?: Map<string, number>
@@ -550,6 +555,18 @@ async function parseAndExecuteFileCommands(
   onAction?: (actions: AgentAction[]) => void
 ): Promise<CommandExecutionResult> {
   const { commands, docSpans } = findFileCommands(response)
+
+  // Assist-injection gate (needsAssist): the model-facing lines below
+  // are memory/context aids for weak models - strong models treat them
+  // as billed-token noise, so they are skipped. Harness bookkeeping and
+  // user-facing step-card notices stay either way. Gated sites:
+  //   - large-read context-pressure NOTE (READ_FILE result path)
+  //   - huge-block "split future work" advisory (command scan)
+  //   - RUN_COMMAND result misdiagnosis hints (appended to the verdict)
+  // Everything else pushed to feedback is protocol-required and always
+  // sent: command results, failure reports, gate notices, retry and
+  // unresolved-edit reminders.
+  const assist = state?.needsAssist !== false
 
   // The model's prose minus command blocks. Approval dialogs hide the
   // chat behind a modal, so the user would otherwise approve a diff or
@@ -870,8 +887,8 @@ async function parseAndExecuteFileCommands(
   // A block can be syntactically valid yet still burn most of the
   // output budget - giant write/edit bodies are exactly what gets
   // truncated next turn. The command is executed as-is; the advisory
-  // only steers the model to split the NEXT one.
-  const hugeCmd = commands.find(c =>
+  // only steers the model to split the NEXT one. (assist-gated)
+  const hugeCmd = assist && commands.find(c =>
     (c.type === 'write' || c.type === 'edit')
     && (c.body?.split('\n').length ?? 0) >= 80)
   if (hugeCmd) {
@@ -1130,11 +1147,13 @@ async function parseAndExecuteFileCommands(
                 status: 'failed',
                 detail: `~${estTokens} tokens (${pct}% of num_ctx ${numCtx})`,
               })
-              feedback.push(
-                `NOTE: ${rel} alone is ~${estTokens} tokens - about ${pct}% of the ${numCtx}-token context window. ` +
-                `A few more reads of this size can saturate the context and produce empty replies; ` +
-                `read only what you need next (use GREP to find the relevant part instead of reading whole files).`
-              )
+              if (assist) {
+                feedback.push(
+                  `NOTE: ${rel} alone is ~${estTokens} tokens - about ${pct}% of the ${numCtx}-token context window. ` +
+                  `A few more reads of this size can saturate the context and produce empty replies; ` +
+                  `read only what you need next (use GREP to find the relevant part instead of reading whole files).`
+                )
+              }
             }
           }
         } else {
@@ -1664,18 +1683,22 @@ async function parseAndExecuteFileCommands(
                 state.preEditTestFailure = { command: r.command, tail }
               }
             }
-            if (/is not recognized|command not found|no such file or directory|cannot find|file not found/i.test(tail)) {
-              hint = '\nThe command or a path it referenced was not found - an environment/path issue, not a test result.'
-            } else if (/FAILED|AssertionError|failures=[1-9]|FAIL:|failed,|\bfailed\b/i.test(tail)) {
-              hint = '\nThe command ran correctly - this exit code means tests/assertions FAILED, not that the tool or environment is broken. Read the failing test names and assertion details in the output above.'
-              if (state?.preEditTestFailure && (state.editsApplied ?? 0) > 0) {
-                hint += ' This suite already failed BEFORE your edits - check whether the same tests were failing earlier; such pre-existing failures are not regressions from your change.'
+            // The misdiagnosis hints below are assist injections for
+            // weak models - the [RESULT] verdict above them stays.
+            if (assist) {
+              if (/is not recognized|command not found|no such file or directory|cannot find|file not found/i.test(tail)) {
+                hint = '\nThe command or a path it referenced was not found - an environment/path issue, not a test result.'
+              } else if (/FAILED|AssertionError|failures=[1-9]|FAIL:|failed,|\bfailed\b/i.test(tail)) {
+                hint = '\nThe command ran correctly - this exit code means tests/assertions FAILED, not that the tool or environment is broken. Read the failing test names and assertion details in the output above.'
+                if (state?.preEditTestFailure && (state.editsApplied ?? 0) > 0) {
+                  hint += ' This suite already failed BEFORE your edits - check whether the same tests were failing earlier; such pre-existing failures are not regressions from your change.'
+                }
+              } else {
+                hint = '\nThe command ran and exited non-zero - the output above is the real result. A non-zero exit does not mean the tool or environment is broken.'
               }
-            } else {
-              hint = '\nThe command ran and exited non-zero - the output above is the real result. A non-zero exit does not mean the tool or environment is broken.'
-            }
-            if ((state?.runFailStreak ?? 0) >= 3) {
-              hint += '\nSeveral commands in a row have failed. Stop probing alternate paths/interpreters - re-read the outputs above and fix the cause they report.'
+              if ((state?.runFailStreak ?? 0) >= 3) {
+                hint += '\nSeveral commands in a row have failed. Stop probing alternate paths/interpreters - re-read the outputs above and fix the cause they report.'
+              }
             }
           } else if (state) {
             state.runFailStreak = 0
@@ -2534,6 +2557,7 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
         readGate: new Set<string>(),
         largeReadWarned: new Set<string>(),
         numCtxLimit: 0,
+        needsAssist: true,
         pathFailStreak: new Map<string, number>(),
         pathSkipped: new Set<string>(),
         phaseGate: null as { file: string; done: string; next: string } | null,
@@ -2551,6 +2575,21 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
         ? (configService.getOllamaNumCtx() ?? 4096)
         : 0
       agentState.numCtxLimit = numCtxLimit
+      // Run-fixed capabilities - the pinned model cannot change mid-run.
+      // metered (billed per request) dedupes the plan-digest injection;
+      // needsAssist (weak tier) gates the [STATE] digest and advisory
+      // notes. Assist Level ('auto'/'on'/'off') overrides the needsAssist
+      // estimate; metered is an objective billing fact and stays fixed.
+      const runCaps = runProvider.capabilities(llmPin.model || '')
+      const assistSetting = configService.getAssistLevel()
+      const assist = assistSetting === 'on' ? true
+        : assistSetting === 'off' ? false
+        : runCaps.needsAssist === true
+      agentState.needsAssist = assist
+      // Last plan digest actually sent - metered providers re-inject
+      // only when it changed (a same-digest resend is pure billed
+      // tokens); free providers inject every step as before.
+      let lastPlanSent: string | null = null
       // The Settings guide is easy to miss - surface the same
       // recommendation once per session when the selected model's
       // working num_ctx is below its known-good value. Session-only
@@ -2654,7 +2693,7 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
       // Streaming: deltas accumulate into a live bubble rendered below the
       // message list. Whether a stream callback is passed at all is decided
       // by the pinned model's declared capability, not the provider id.
-      const supportsStream = runProvider.capabilities(llmPin.model || '').streaming
+      const supportsStream = runCaps.streaming
       const makeStreamHandler = () => {
         streamedRef.current = ''
         const onDelta = supportsStream
@@ -2767,7 +2806,13 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
         // digest riding along in the history just re-spends input tokens
         // (paid tokens on API providers).
         const planSection = await readPlanSection()
-        const sendInput = planSection ? `${planSection}\n${currentInput}` : currentInput
+        // On metered providers an unchanged digest is a pure re-bill -
+        // it rides again only when the plan actually moved (first sight,
+        // a "- [x]" flip, item changes). Free providers re-inject every
+        // step as before.
+        const injectPlan = !!planSection && (!runCaps.metered || planSection !== lastPlanSent)
+        if (injectPlan) lastPlanSent = planSection
+        const sendInput = injectPlan ? `${planSection}\n${currentInput}` : currentInput
 
         const { onDelta, getStreamed } = makeStreamHandler()
         const callStart = performance.now()
@@ -3023,7 +3068,7 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
         // STATE line first reminds them what they have already done so
         // they neither redo it nor ask the user about it.
         currentInput =
-          formatStateDigest(agentState) +
+          (assist ? formatStateDigest(agentState) : '') +
           `Command execution results:\n${feedback.join('\n\n')}\n\n` +
           // Models often abandon a failed edit and keep reading files or
           // running tests instead of retrying it. While any write/edit is

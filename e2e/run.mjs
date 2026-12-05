@@ -156,7 +156,7 @@ async function installOllamaMock(page) {
   })
 }
 
-async function launchApp({ profileDir, focus = false, ollama = false, ollamaModel = 'e2e-model' }) {
+async function launchApp({ profileDir, focus = false, ollama = false, ollamaModel = 'e2e-model', storage = {} }) {
   const args = [mainJs, `--user-data-dir=${profileDir}`]
   // This shell runs inside an Electron-based tool, so ELECTRON_RUN_AS_NODE
   // leaks into every child process and would launch the app as plain Node.
@@ -195,7 +195,7 @@ async function launchApp({ profileDir, focus = false, ollama = false, ollamaMode
   // intercepts before the app's first real load - routes persist across
   // the reload below.
   if (ollama) await installOllamaMock(page)
-  await page.addInitScript(({ focus, proxyUrl, ollama, ollamaModel }) => {
+  await page.addInitScript(({ focus, proxyUrl, ollama, ollamaModel, storage }) => {
     if (ollama) {
       localStorage.setItem('llm_provider', 'ollama')
       localStorage.setItem('ollama_model', ollamaModel)
@@ -214,7 +214,10 @@ async function launchApp({ profileDir, focus = false, ollama = false, ollamaMode
     localStorage.removeItem('last_project_path')
     localStorage.removeItem('last_no_project_conv')
     localStorage.setItem('chat_focus', focus ? '1' : '0')
-  }, { focus, proxyUrl: `http://127.0.0.1:${mockPort}`, ollama, ollamaModel })
+    // Per-test overrides (model selection, assist_level, ...) - set here
+    // so they land before configService.loadConfig runs at startup.
+    for (const [k, v] of Object.entries(storage)) localStorage.setItem(k, v)
+  }, { focus, proxyUrl: `http://127.0.0.1:${mockPort}`, ollama, ollamaModel, storage })
   // Vite's cold-start dependency re-optimization can force a full page
   // reload that aborts THIS reload with ERR_ABORTED - retry briefly, then
   // the quiet-navigation wait below gates the test on a stable page.
@@ -1635,6 +1638,188 @@ test('V-28 scoped run stops at a か。 question ending', async () => {
       { timeout: 20000 })
     assert.strictEqual(reqs.length, 1,
       `a continuation request went out past the boundary:\n${reqs[1] ?? ''}`)
+  } finally { await app.close() }
+})
+
+// W-1 (v1.10.0 T35): on a metered provider an unchanged plan digest is
+// a pure re-bill - it must not ride a second consecutive step, and a
+// strong-tier model (needsAssist=false) must not get the [STATE]
+// assist digest either.
+test('W-1  metered strong model: plan digest deduped, no [STATE]', async () => {
+  const tmp = mkTmp('tsp-w1-')
+  const proj = path.join(tmp, 'proj')
+  fs.mkdirSync(proj)
+  fs.writeFileSync(path.join(proj, 'develop-plan.md'), '# Plan\n- [ ] 1. open task\n')
+  fs.writeFileSync(path.join(proj, 'f.js'), 'const a = 1\n')
+  const { app, page } = await launchApp({ profileDir: mkTmp('tsp-prof-') })
+  try {
+    await openProject(page, proj)
+    const reqs = []
+    await mockGemini(page, [
+      '// READ_FILE: f.js',
+      '// LIST_FILES: .',
+      'W1_DONE',
+    ], reqs)
+    await sendChat(page, 'work on the plan')
+    await waitForMarker(page, 'W1_DONE')
+    assert.ok(reqs.length >= 3, `expected >=3 LLM calls, got ${reqs.length}`)
+    assert.ok(reqs[0].includes('[PLAN]'), 'first request lacks the plan digest')
+    assert.ok(!reqs[1].includes('[PLAN]'),
+      'unchanged plan digest was re-billed on step 2')
+    assert.ok(!reqs[2].includes('[PLAN]'),
+      'unchanged plan digest was re-billed on step 3')
+    assert.ok(!reqs[1].includes('[STATE]') && !reqs[2].includes('[STATE]'),
+      'strong-tier model received the [STATE] assist digest')
+  } finally { await app.close() }
+})
+
+// W-2 (v1.10.0 T35): the flash-lite tier is metered AND weak -
+// deduping still saves tokens, but the assist injections ([STATE])
+// must survive.
+test('W-2  metered weak tier (-lite): digest deduped but [STATE] kept', async () => {
+  const tmp = mkTmp('tsp-w2-')
+  const proj = path.join(tmp, 'proj')
+  fs.mkdirSync(proj)
+  fs.writeFileSync(path.join(proj, 'develop-plan.md'), '# Plan\n- [ ] 1. open task\n')
+  fs.writeFileSync(path.join(proj, 'f.js'), 'const a = 1\n')
+  const { app, page } = await launchApp({
+    profileDir: mkTmp('tsp-prof-'),
+    storage: { gemini_model: 'gemini-3.5-flash-lite' },
+  })
+  try {
+    await openProject(page, proj)
+    const reqs = []
+    await mockGemini(page, [
+      '// READ_FILE: f.js',
+      'W2_DONE',
+    ], reqs)
+    await sendChat(page, 'work on the plan')
+    await waitForMarker(page, 'W2_DONE')
+    assert.ok(reqs.length >= 2, `expected >=2 LLM calls, got ${reqs.length}`)
+    assert.ok(reqs[0].includes('[PLAN]'), 'first request lacks the plan digest')
+    assert.ok(!reqs[1].includes('[PLAN]'),
+      'unchanged plan digest was re-billed even on the weak tier')
+    assert.ok(reqs[1].includes('[STATE]'),
+      'weak tier lost the [STATE] assist digest')
+  } finally { await app.close() }
+})
+
+// W-3 (v1.10.0 T35): dedup is change-triggered, not skipped - a "- [x]"
+// flip changes the digest, so the next step re-injects it even on a
+// metered provider.
+test('W-3  changed plan digest is re-injected on metered providers', async () => {
+  const tmp = mkTmp('tsp-w3-')
+  const proj = path.join(tmp, 'proj')
+  fs.mkdirSync(proj)
+  const planPath = path.join(proj, 'develop-plan.md')
+  fs.writeFileSync(planPath, '# Plan\n- [ ] 1. fix script.js\n')
+  const { app, page } = await launchApp({ profileDir: mkTmp('tsp-prof-') })
+  try {
+    await openProject(page, proj)
+    const markDone =
+      '// EDIT_FILE: develop-plan.md\n<<<<<<< SEARCH\n- [ ] 1. fix script.js\n=======\n- [x] 1. fix script.js\n>>>>>>> REPLACE\n// END_EDIT_FILE'
+    const reqs = []
+    await mockGemini(page, [
+      '// READ_FILE: develop-plan.md',
+      markDone,
+      'W3_DONE',
+    ], reqs)
+    await sendChat(page, 'mark the plan item done')
+    await page.waitForSelector('.file-edit-approval', { timeout: 30000 })
+    await page.click('.approve-button')
+    await waitForMarker(page, 'W3_DONE')
+    assert.ok(reqs.length >= 3, `expected >=3 LLM calls, got ${reqs.length}`)
+    assert.ok(!reqs[1].includes('[PLAN]'),
+      'unchanged digest leaked into step 2')
+    const last = reqs[2].replace(/\\"/g, '"')
+    assert.ok(last.includes('[PLAN]'),
+      'changed digest was not re-injected after the "- [x]" flip')
+    assert.ok(last.includes('1 of 1 items done'),
+      're-injected digest does not reflect the new mark')
+  } finally { await app.close() }
+})
+
+// W-4 (v1.10.0 T35): Ollama is free - the small tier keeps every-step
+// [PLAN] and [STATE] injections unchanged. Also proves the e-notation
+// tag fix: gemma4:e4b is small-tier (needsAssist), not 4B.
+test('W-4  ollama small model keeps every-step [PLAN] and [STATE]', async () => {
+  const tmp = mkTmp('tsp-w4-')
+  const proj = path.join(tmp, 'proj')
+  fs.mkdirSync(proj)
+  fs.writeFileSync(path.join(proj, 'develop-plan.md'), '# Plan\n- [ ] 1. open task\n')
+  fs.writeFileSync(path.join(proj, 'f.js'), 'const a = 1\n')
+  const { app, page } = await launchApp({
+    profileDir: mkTmp('tsp-prof-'),
+    ollama: true,
+    ollamaModel: 'gemma4:e4b',
+  })
+  try {
+    await openProject(page, proj)
+    const reqs = []
+    await mockGemini(page, [
+      '// READ_FILE: f.js',
+      'W4_DONE',
+    ], reqs)
+    await sendChat(page, 'work on the plan')
+    await waitForMarker(page, 'W4_DONE')
+    assert.ok(reqs.length >= 2, `expected >=2 LLM calls, got ${reqs.length}`)
+    assert.ok(reqs[0].includes('[PLAN]'), 'first request lacks the plan digest')
+    assert.ok(reqs[1].includes('[PLAN]'),
+      'free provider lost the every-step plan digest')
+    assert.ok(reqs[1].includes('[STATE]'),
+      'small ollama model lost the [STATE] assist digest')
+  } finally { await app.close() }
+})
+
+// W-5 (v1.10.0 T35): the Assist Level "on" override beats the
+// needsAssist=false estimate of a strong-tier model.
+test('W-5  Assist Level "on" forces [STATE] on a strong model', async () => {
+  const tmp = mkTmp('tsp-w5-')
+  const proj = path.join(tmp, 'proj')
+  fs.mkdirSync(proj)
+  fs.writeFileSync(path.join(proj, 'f.js'), 'const a = 1\n')
+  const { app, page } = await launchApp({
+    profileDir: mkTmp('tsp-prof-'),
+    storage: { assist_level: 'on' },
+  })
+  try {
+    await openProject(page, proj)
+    const reqs = []
+    await mockGemini(page, [
+      '// READ_FILE: f.js',
+      'W5_DONE',
+    ], reqs)
+    await sendChat(page, 'read f.js')
+    await waitForMarker(page, 'W5_DONE')
+    assert.ok(reqs.length >= 2, `expected >=2 LLM calls, got ${reqs.length}`)
+    assert.ok(reqs[1].includes('[STATE]'),
+      'assist_level=on did not force the [STATE] digest')
+  } finally { await app.close() }
+})
+
+// W-6 (v1.10.0 T35): the Assist Level "off" override beats the
+// needsAssist=true estimate of a weak-tier model.
+test('W-6  Assist Level "off" drops [STATE] on a weak model', async () => {
+  const tmp = mkTmp('tsp-w6-')
+  const proj = path.join(tmp, 'proj')
+  fs.mkdirSync(proj)
+  fs.writeFileSync(path.join(proj, 'f.js'), 'const a = 1\n')
+  const { app, page } = await launchApp({
+    profileDir: mkTmp('tsp-prof-'),
+    storage: { gemini_model: 'gemini-3.5-flash-lite', assist_level: 'off' },
+  })
+  try {
+    await openProject(page, proj)
+    const reqs = []
+    await mockGemini(page, [
+      '// READ_FILE: f.js',
+      'W6_DONE',
+    ], reqs)
+    await sendChat(page, 'read f.js')
+    await waitForMarker(page, 'W6_DONE')
+    assert.ok(reqs.length >= 2, `expected >=2 LLM calls, got ${reqs.length}`)
+    assert.ok(!reqs[1].includes('[STATE]'),
+      'assist_level=off still sent the [STATE] digest')
   } finally { await app.close() }
 })
 

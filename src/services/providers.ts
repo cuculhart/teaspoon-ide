@@ -10,6 +10,11 @@ export interface ModelCaps {
   thinking?: 'unsupported' | 'optional' | 'always-on'
   promptVariant: 'full' | 'compact'
   historyWindow?: number
+  // Tokens are billed per request (cloud API / org quota) vs free local.
+  metered?: boolean
+  // Weak models need harness "assist" injections (state digest,
+  // advisories); strong models treat them as noise.
+  needsAssist?: boolean
 }
 
 export interface ModelInfo {

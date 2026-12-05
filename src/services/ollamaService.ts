@@ -11,13 +11,21 @@ import {
 } from './agentPrompt'
 import type { ModelCaps, TokenUsage } from './providers'
 
+function modelTag(model: string): string {
+  return model.includes(':') ? model.slice(model.indexOf(':') + 1) : model
+}
+
 // Parameter count in billions parsed from the model tag ("qwen3:1.7b" -> 1.7);
 // null when the tag carries no size marker.
 function tagSizeBillions(model: string): number | null {
-  const tag = model.includes(':') ? model.slice(model.indexOf(':') + 1) : model
-  const m = /(\d+(?:\.\d+)?)b/i.exec(tag)
+  const m = /(\d+(?:\.\d+)?)b/i.exec(modelTag(model))
   return m ? parseFloat(m[1]) : null
 }
+
+// An "e<N>b" marker (gemma4:e4b) is an effective-parameter count, not a
+// literal billion count - a raw "4b" parse would disqualify e4b from the
+// small tier even though real runs show typical small-model symptoms.
+const EFFECTIVE_SIZE_TAG_RE = /e\d+(?:\.\d+)?b/i
 
 // Below ~3B params, long prompts and deep history degrade instruction-
 // following, so small models get the compact prompt and only recent turns.
@@ -88,12 +96,17 @@ class OllamaService {
   // Per-model capabilities - the agent loop/UI read these through the
   // provider registry instead of branching on the provider id.
   capabilities(model: string): ModelCaps {
-    const small = (tagSizeBillions(model) ?? Infinity) < SMALL_MODEL_MAX_B
+    const small = EFFECTIVE_SIZE_TAG_RE.test(modelTag(model))
+      || (tagSizeBillions(model) ?? Infinity) < SMALL_MODEL_MAX_B
     return {
       streaming: true,
       thinking: THINK_ALWAYS_ON_RE.test(model) ? 'always-on' : 'optional',
       promptVariant: small ? 'compact' : 'full',
       historyWindow: small ? SMALL_MODEL_HISTORY : undefined,
+      // Local inference is free - a bigger prompt only costs num_ctx
+      // headroom, never billed tokens.
+      metered: false,
+      needsAssist: small,
     }
   }
 

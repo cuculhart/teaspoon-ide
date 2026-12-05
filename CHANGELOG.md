@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-05
+
+Minor release that cuts input-token spend on metered (paid) providers.
+The agent-hardening injections added in v1.9.0 - plan digest, [STATE]
+digest, advisory notes - re-ride the prompt every step, which is free
+on local Ollama but billed on Gemini (backlog T35).
+
+### Added
+
+- **`metered` and `needsAssist` model capabilities** (extends the T9
+  ModelCaps registry): `metered` marks providers whose every input
+  token is billed (Gemini - personal key and managed/LiteLLM session
+  alike); `needsAssist` marks weak-tier models that still benefit from
+  the harness's memory aids. Gemini's `*-lite` family is the known
+  weak tier; Ollama's small-model rule applies, now including
+  effective-parameter tags (`gemma4:e4b` was misread as 4B and lost
+  its small-tier treatment).
+- **Assist Level setting** (Settings > LLM Provider): `auto` follows
+  the per-model needsAssist estimate, `on`/`off` override it - the
+  estimate is a pattern table and can miss new model tiers, so the
+  user can correct it without waiting for a release. The row also
+  shows the recommended value for the current model.
+
+### Changed
+
+- **Plan digest is injected only when it changed on metered
+  providers**: an unchanged `[PLAN]` digest re-sent every step was
+  pure billed tokens (~300-400 tokens per step). First sight and plan
+  updates ("- [x]" flips, item edits) still inject, so plan-driven
+  mode is preserved; free providers keep the every-step reminder.
+- **[STATE] digest and advisory injections are skipped for
+  non-assist models**: the small-model memory aids (state digest,
+  large-read context-pressure note, huge-block split advisory, and
+  the misdiagnosis hints appended to RUN_COMMAND verdicts) are noise
+  for strong models. Protocol-required feedback - command results,
+  failure reports, gate notices, retry/unresolved-edit reminders - is
+  unchanged, so the agent loop behaves identically.
+
 ## [1.9.1] - 2026-11-28
 
 Patch release fixing a race where the startup conversation restore
